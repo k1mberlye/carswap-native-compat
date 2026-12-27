@@ -166,19 +166,26 @@ static NTSTATUS NTAPI read_hook(HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, 
     if (status == 0x103 && event && io && buffer && at >= 0 &&
         (uint64_t)at < g_last && (uint64_t)at + length > g_first) {
         DWORD error = GetLastError();
-        DWORD waited = WaitForSingleObject(event, INFINITE);
-        if (waited == WAIT_OBJECT_0) {
-            status = io->Status;
-            if (status == 0) {
-                if (InterlockedIncrement(&g_pending) <= 8)
-                    say("overlapped archive read completed before swap (%lu bytes at %lld)", length, (long long)at);
+        LARGE_INTEGER size;
+        /* Do not stall unrelated overlapped files whose offsets happen to overlap
+         * the patched archive's address range. Confirm the handle is the target
+         * archive before waiting for its completion event. */
+        if (GetFileSizeEx(file, &size) &&
+            (uint64_t)size.QuadPart == g_patches[0].archive_size) {
+            DWORD waited = WaitForSingleObject(event, INFINITE);
+            if (waited == WAIT_OBJECT_0) {
+                status = io->Status;
+                if (status == 0) {
+                    if (InterlockedIncrement(&g_pending) <= 8)
+                        say("overlapped archive read completed before swap (%lu bytes at %lld)", length, (long long)at);
+                } else {
+                    if (InterlockedIncrement(&g_pending) <= 8)
+                        say("overlapped archive read completed with NTSTATUS 0x%08lx", (unsigned long)status);
+                }
             } else {
                 if (InterlockedIncrement(&g_pending) <= 8)
-                    say("overlapped archive read completed with NTSTATUS 0x%08lx", (unsigned long)status);
+                    say("overlapped archive read wait failed (%lu)", (unsigned long)waited);
             }
-        } else {
-            if (InterlockedIncrement(&g_pending) <= 8)
-                say("overlapped archive read wait failed (%lu)", (unsigned long)waited);
         }
         SetLastError(error);
     }
