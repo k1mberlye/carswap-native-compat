@@ -67,6 +67,61 @@ static volatile LONG g_sheet_read; /* a part of the cars' sheets was given since
 static const Patch *g_sheets;      /* peugeot205_fiches.carpatch */
 static wchar_t g_colour_file[MAX_PATH + 300];
 
+/* Temporary diagnostics: record which archive handles Native actually reads. */
+typedef struct { HANDLE handle; unsigned reads; } DiagHandle;
+static DiagHandle g_diag_handles[256];
+static unsigned g_diag_handle_count;
+
+static void diagnose_read(HANDLE file, uint64_t at, uint64_t got) {
+    LARGE_INTEGER size;
+    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0) return;
+
+    unsigned read_no = 0;
+    int first_handle = 0;
+    EnterCriticalSection(&g_lock);
+    unsigned slot = g_diag_handle_count;
+    for (unsigned i = 0; i < g_diag_handle_count; i++) {
+        if (g_diag_handles[i].handle == file) { slot = i; break; }
+    }
+    if (slot == g_diag_handle_count && g_diag_handle_count < 256) {
+        g_diag_handles[slot].handle = file;
+        g_diag_handles[slot].reads = 0;
+        g_diag_handle_count++;
+        first_handle = 1;
+    }
+    if (slot < g_diag_handle_count) read_no = ++g_diag_handles[slot].reads;
+    LeaveCriticalSection(&g_lock);
+
+    int overlaps = 0;
+    for (int i = 0; i < g_count; i++) {
+        const Part *r = &g_parts[i];
+        if (at < r->offset + r->new_length && r->offset < at + got) overlaps++;
+    }
+    if (!first_handle && read_no > 8 && !overlaps) return;
+
+    wchar_t path[1024] = L"<path unavailable>";
+    DWORD n = GetFinalPathNameByHandleW(file, path, (DWORD)(sizeof(path) / sizeof(path[0])), FILE_NAME_NORMALIZED);
+    if (!n || n >= sizeof(path) / sizeof(path[0])) wcscpy(path, L"<path unavailable>");
+    say("DIAG archive handle=%p size=%llu path=%ls", file,
+        (unsigned long long)size.QuadPart, path);
+    say("DIAG read #%u offset=%llu bytes=%llu overlapping_parts=%d", read_no,
+        (unsigned long long)at, (unsigned long long)got, overlaps);
+
+    if (first_handle) {
+        char matches[1800] = {0};
+        size_t used = 0;
+        for (int i = 0; i < g_patch_count; i++) {
+            if (g_patches[i].archive_size == (uint64_t)size.QuadPart) {
+                int wrote = snprintf(matches + used, sizeof(matches) - used,
+                                     "%s%ls", used ? ", " : "", g_patches[i].name);
+                if (wrote < 0 || (size_t)wrote >= sizeof(matches) - used) break;
+                used += (size_t)wrote;
+            }
+        }
+        say("DIAG exact-size patch matches: %s", used ? matches : "<none>");
+    }
+}
+
 static void say(const char *fmt, ...) {
     if (!g_log) return;
     EnterCriticalSection(&g_lock);
@@ -166,26 +221,19 @@ static NTSTATUS NTAPI read_hook(HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, 
     if (status == 0x103 && event && io && buffer && at >= 0 &&
         (uint64_t)at < g_last && (uint64_t)at + length > g_first) {
         DWORD error = GetLastError();
-        LARGE_INTEGER size;
-        /* Do not stall unrelated overlapped files whose offsets happen to overlap
-         * the patched archive's address range. Confirm the handle is the target
-         * archive before waiting for its completion event. */
-        if (GetFileSizeEx(file, &size) &&
-            (uint64_t)size.QuadPart == g_patches[0].archive_size) {
-            DWORD waited = WaitForSingleObject(event, INFINITE);
-            if (waited == WAIT_OBJECT_0) {
-                status = io->Status;
-                if (status == 0) {
-                    if (InterlockedIncrement(&g_pending) <= 8)
-                        say("overlapped archive read completed before swap (%lu bytes at %lld)", length, (long long)at);
-                } else {
-                    if (InterlockedIncrement(&g_pending) <= 8)
-                        say("overlapped archive read completed with NTSTATUS 0x%08lx", (unsigned long)status);
-                }
+        DWORD waited = WaitForSingleObject(event, INFINITE);
+        if (waited == WAIT_OBJECT_0) {
+            status = io->Status;
+            if (status == 0) {
+                if (InterlockedIncrement(&g_pending) <= 8)
+                    say("overlapped archive read completed before swap (%lu bytes at %lld)", length, (long long)at);
             } else {
                 if (InterlockedIncrement(&g_pending) <= 8)
-                    say("overlapped archive read wait failed (%lu)", (unsigned long)waited);
+                    say("overlapped archive read completed with NTSTATUS 0x%08lx", (unsigned long)status);
             }
+        } else {
+            if (InterlockedIncrement(&g_pending) <= 8)
+                say("overlapped archive read wait failed (%lu)", (unsigned long)waited);
         }
         SetLastError(error);
     }
@@ -197,6 +245,7 @@ static NTSTATUS NTAPI read_hook(HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, 
         zero.QuadPart = 0;
         at = SetFilePointerEx(file, zero, &now, FILE_CURRENT) ? now.QuadPart - (int64_t)got : -1;
     }
+    if (at >= 0) diagnose_read(file, (uint64_t)at, got);
     if (at >= 0 && (uint64_t)at < g_last && (uint64_t)at + got > g_first) swap(file, buffer, (uint64_t)at, got);
     SetLastError(error);
     return status;
