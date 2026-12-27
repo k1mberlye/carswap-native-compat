@@ -156,12 +156,30 @@ static NTSTATUS NTAPI read_hook(HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, 
     /* copied before the call: the caller may reuse it. Without one, the file's own position is used */
     int64_t at = offset ? offset->QuadPart : -1;
     NTSTATUS status = g_read(file, event, apc, ctx, io, buffer, length, offset, key);
-    if (status == 0x103 && at >= 0 && (uint64_t)at < g_last && (uint64_t)at + length > g_first) {
-        LARGE_INTEGER size; /* still under way: its bytes cannot be swapped here */
+    /* Tequila Native opens its archive handles with FILE_FLAG_OVERLAPPED and supplies
+     * an event in OVERLAPPED.hEvent.  NtReadFile therefore returns STATUS_PENDING
+     * before the buffer is ready.  Wait for that event here so the swap happens
+     * before the caller can observe/consume the completed buffer.  This deliberately
+     * makes only matching archive reads synchronous; it avoids a worker-thread race
+     * where the game could consume the buffer before a background patch is applied.
+     * If there is no event, retain the original non-blocking behaviour. */
+    if (status == 0x103 && event && io && buffer && at >= 0 &&
+        (uint64_t)at < g_last && (uint64_t)at + length > g_first) {
         DWORD error = GetLastError();
-        if (GetFileSizeEx(file, &size) && (uint64_t)size.QuadPart == g_patches[0].archive_size &&
-            InterlockedIncrement(&g_pending) <= 8)
-            say("a read that ends later was left alone (%lu bytes at %lld)", length, (long long)at);
+        DWORD waited = WaitForSingleObject(event, INFINITE);
+        if (waited == WAIT_OBJECT_0) {
+            status = io->Status;
+            if (status == 0) {
+                if (InterlockedIncrement(&g_pending) <= 8)
+                    say("overlapped archive read completed before swap (%lu bytes at %lld)", length, (long long)at);
+            } else {
+                if (InterlockedIncrement(&g_pending) <= 8)
+                    say("overlapped archive read completed with NTSTATUS 0x%08lx", (unsigned long)status);
+            }
+        } else {
+            if (InterlockedIncrement(&g_pending) <= 8)
+                say("overlapped archive read wait failed (%lu)", (unsigned long)waited);
+        }
         SetLastError(error);
     }
     if (status != 0 || !io || !buffer || !io->Information) return status;
