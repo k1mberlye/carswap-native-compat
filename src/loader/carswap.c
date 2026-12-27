@@ -67,6 +67,8 @@ static volatile LONG g_sheet_read; /* a part of the cars' sheets was given since
 static const Patch *g_sheets;      /* peugeot205_fiches.carpatch */
 static wchar_t g_colour_file[MAX_PATH + 300];
 
+static void say(const char *fmt, ...);
+
 /* Temporary diagnostics: record which archive handles Native actually reads. */
 typedef struct { HANDLE handle; unsigned reads; } DiagHandle;
 static DiagHandle g_diag_handles[256];
